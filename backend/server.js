@@ -11,8 +11,10 @@ const { apiLimiter } = require('./middleware/rateLimiter');
 // Load environment variables (reloads filesystem .env values on watch reload)
 dotenv.config();
 
-// Connect to MongoDB database
-connectDB();
+// Connect to MongoDB database (skip auto-connect in automated test environment)
+if (process.env.NODE_ENV !== 'test') {
+  connectDB();
+}
 
 const app = express();
 

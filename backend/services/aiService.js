@@ -5,13 +5,18 @@ const isGeminiEnabled = () => {
   return !!process.env.GEMINI_API_KEY;
 };
 
-
-
-// Initialize Gemini SDK
-let genAI;
-if (isGeminiEnabled()) {
-  genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-}
+// Lazily retrieve Gemini client so runtime/test env changes are respected
+let cachedApiKey = null;
+let genAI = null;
+const getGeminiClient = () => {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+  if (!genAI || cachedApiKey !== apiKey) {
+    genAI = new GoogleGenerativeAI(apiKey);
+    cachedApiKey = apiKey;
+  }
+  return genAI;
+};
 
 // @desc    Check if two question texts are too similar (basic deduplication)
 // @param   newQuestion: String, previousList: Array of strings
@@ -23,11 +28,26 @@ function isTooSimilar(newQuestion, previousList) {
 
   for (const prev of previousList) {
     const normalizedPrev = normalize(prev);
-    // Check if they share more than 70% of words (sliding window approach)
-    const newWords = new Set(normalizedNew.split(' '));
-    const prevWords = normalizedPrev.split(' ');
-    const commonWords = prevWords.filter(w => newWords.has(w) && w.length > 3);
-    const similarity = commonWords.length / Math.max(newWords.size, prevWords.length);
+    if (!normalizedPrev) continue;
+    if (normalizedNew === normalizedPrev) {
+      console.warn('[AI SERVICE] Exact duplicate detected. Retrying...');
+      return true;
+    }
+
+    const newWords = new Set(normalizedNew.split(' ').filter(Boolean));
+    const prevWords = normalizedPrev.split(' ').filter(Boolean);
+    const sigNew = new Set([...newWords].filter(w => w.length > 3));
+    const sigPrev = prevWords.filter(w => w.length > 3);
+
+    let similarity = 0;
+    if (sigNew.size > 0 && sigPrev.length > 0) {
+      const commonSig = sigPrev.filter(w => sigNew.has(w));
+      similarity = commonSig.length / Math.max(sigNew.size, new Set(sigPrev).size);
+    } else {
+      const commonAll = prevWords.filter(w => newWords.has(w));
+      similarity = commonAll.length / Math.max(newWords.size, new Set(prevWords).size, 1);
+    }
+
     if (similarity > 0.7) {
       console.warn(`[AI SERVICE] Duplicate detected (similarity: ${(similarity * 100).toFixed(0)}%). Retrying...`);
       return true;
@@ -72,7 +92,8 @@ exports.generateAIQuestion = async (level, previousQuestionsList = []) => {
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     try {
-      const model = genAI.getGenerativeModel({ model: 'gemini-3.5-flash' });
+      const client = getGeminiClient();
+      const model = client.getGenerativeModel({ model: 'gemini-3.5-flash' });
 
       // Build a strongly-worded anti-duplication context
       let previousQuestionsContext;
@@ -149,9 +170,14 @@ ${retryNote}`;
         ? parsed.correctOptionIndex
         : 0;
 
-      const optionsList = Array.isArray(parsed.options) && parsed.options.length === 4
-        ? parsed.options.map(String)
-        : ['Option A', 'Option B', 'Option C', 'Option D'];
+      if (!Array.isArray(parsed.options) || parsed.options.length !== 4) {
+        throw new Error('Invalid options array received from Gemini');
+      }
+
+      const optionsList = parsed.options.map(o => String(o).trim());
+      if (new Set(optionsList).size < 4) {
+        throw new Error('Duplicate options received from Gemini');
+      }
 
       const optionsObj = {
         A: optionsList[0],
@@ -204,7 +230,8 @@ exports.generateHint = async (questionText, options, hintNumber = 1) => {
   }
 
   try {
-    const model = genAI.getGenerativeModel({ model: 'gemini-3.5-flash' });
+    const client = getGeminiClient();
+    const model = client.getGenerativeModel({ model: 'gemini-3.5-flash' });
 
     const hintDirectiveness = {
       1: 'Level 1 Clue: Give a simple 1-sentence clue about the basic formula or idea to use.',
@@ -271,7 +298,8 @@ exports.analyzePerformance = async (quizData) => {
   }
 
   try {
-    const model = genAI.getGenerativeModel({ model: 'gemini-3.5-flash' });
+    const client = getGeminiClient();
+    const model = client.getGenerativeModel({ model: 'gemini-3.5-flash' });
 
     const schema = {
       type: 'object',
@@ -351,8 +379,47 @@ Please generate:
 
 // --- Programmatic Mock Generators (No Stored Database Questions) ---
 
+// Helper: ensure 4 strictly unique option strings (correctValue + 3 distinct distractors)
+function buildDistinctOptions(correctValue, candidates, fallbackFn) {
+  const unique = [String(correctValue)];
+  const seen = new Set(unique);
+
+  for (const cand of candidates) {
+    const str = String(cand);
+    if (!seen.has(str)) {
+      seen.add(str);
+      unique.push(str);
+      if (unique.length === 4) break;
+    }
+  }
+
+  let step = 1;
+  while (unique.length < 4) {
+    const extra = String(fallbackFn(step));
+    if (!seen.has(extra)) {
+      seen.add(extra);
+      unique.push(extra);
+    }
+    step++;
+  }
+
+  return unique;
+}
+
+// Helper: shift uppercase word letters by shiftAmount
+function shiftWord(word, shiftAmount) {
+  return word
+    .split('')
+    .map((ch) => {
+      const code = ch.charCodeAt(0) - 65;
+      const shifted = ((code + shiftAmount) % 26 + 26) % 26;
+      return String.fromCharCode(65 + shifted);
+    })
+    .join('');
+}
+
 // @desc    Dynamically generate a question programmatically
-function generateDynamicMockQuestion(level, previousQuestionsList) {
+function generateDynamicMockQuestion(level, previousQuestionsList = []) {
   const topics = {
     Basic: ['Percentages', 'Profit & Loss', 'Average', 'Ratio', 'Simple Interest'],
     Intermediate: ['Probability', 'Clocks', 'Compound Interest', 'Coding-Decoding'],
@@ -362,12 +429,13 @@ function generateDynamicMockQuestion(level, previousQuestionsList) {
   };
 
   const levelTopics = topics[level] || topics.Basic;
-  
+
   // Accept both string list and object list for previousQuestionsList
   const isObjectList = previousQuestionsList.length > 0 && typeof previousQuestionsList[0] === 'object';
   const askedQuestions = isObjectList
     ? previousQuestionsList.map(q => q.questionText)
     : previousQuestionsList;
+  const askedSet = new Set(askedQuestions.map(q => String(q).trim().toLowerCase()));
   const askedTopics = isObjectList
     ? previousQuestionsList.map(q => q.topic || '')
     : [];
@@ -377,196 +445,286 @@ function generateDynamicMockQuestion(level, previousQuestionsList) {
     topic = levelTopics[Math.floor(Math.random() * levelTopics.length)];
   }
 
-  let questionText = '';
-  let options = { A: '', B: '', C: '', D: '' };
-  let correctOption = 'A';
-  let explanation = '';
+  const buildSingleQuestion = (selectedTopic) => {
+    let questionText = '';
+    let correctAnswer = '';
+    let optionValues = [];
+    let explanation = '';
 
-  // Generate based on topic
-  if (topic === 'Percentages') {
-    const total = (Math.floor(Math.random() * 9) + 4) * 10; // 40 to 120
-    const percent = (Math.floor(Math.random() * 5) + 3) * 10; // 30 to 70
-    const boys = Math.round(total * (1 - percent / 100));
-    questionText = `In a class of ${total} students, ${percent}% are girls. How many boys are in the class?`;
-    options.A = `${boys}`;
-    options.B = `${total - boys + 10}`;
-    options.C = `${Math.round(total * (percent / 100))}`;
-    options.D = `${boys + 5}`;
-    explanation = `If ${percent}% are girls, then boys represent ${100 - percent}% of the class. Therefore, number of boys = ${100 - percent}% of ${total} = (${100 - percent}/100) * ${total} = ${boys}.`;
-  } 
-  else if (topic === 'Profit & Loss') {
-    const cp = (Math.floor(Math.random() * 15) + 5) * 10; // 50 to 190
-    const profitPercent = (Math.floor(Math.random() * 6) + 2) * 5; // 10 to 40
-    const sp = cp * (1 + profitPercent / 100);
-    questionText = `A shopkeeper buys an item for $${cp} and sells it for $${sp}. What is the profit percentage?`;
-    options.A = `${profitPercent}%`;
-    options.B = `${profitPercent + 5}%`;
-    options.C = `${profitPercent - 5}%`;
-    options.D = `${Math.round(profitPercent * 1.2)}%`;
-    explanation = `Profit = Selling Price - Cost Price = $${sp} - $${cp} = $${sp - cp}. Profit % = (Profit / Cost Price) * 100 = (${sp - cp} / ${cp}) * 100 = ${profitPercent}%.`;
-  }
-  else if (topic === 'Average') {
-    const num1 = Math.floor(Math.random() * 30) + 10;
-    const num2 = Math.floor(Math.random() * 30) + 20;
-    const num3 = Math.floor(Math.random() * 30) + 30;
-    const avg = Math.round(((num1 + num2 + num3) / 3) * 10) / 10;
-    questionText = `Find the average of the three numbers: ${num1}, ${num2}, and ${num3}.`;
-    options.A = `${avg}`;
-    options.B = `${Math.round((avg + 2) * 10) / 10}`;
-    options.C = `${Math.round((avg - 1.5) * 10) / 10}`;
-    options.D = `${Math.round((avg * 1.1) * 10) / 10}`;
-    explanation = `Average = (Sum of all values) / Total number of values = (${num1} + ${num2} + ${num3}) / 3 = ${num1 + num2 + num3} / 3 = ${avg}.`;
-  }
-  else if (topic === 'Ratio') {
-    const ratioVal = Math.floor(Math.random() * 3) + 2; // 2, 3, 4
-    const totalParts = ratioVal + (ratioVal + 1); // e.g. 2:3 -> 5 parts
-    const multiplier = (Math.floor(Math.random() * 5) + 5) * 2; // 10 to 18
-    const sum = totalParts * multiplier;
-    const smaller = ratioVal * multiplier;
-    questionText = `If the ratio of two numbers is ${ratioVal}:${ratioVal + 1} and their sum is ${sum}, find the smaller number.`;
-    options.A = `${smaller}`;
-    options.B = `${smaller + multiplier}`;
-    options.C = `${smaller - multiplier}`;
-    options.D = `${sum / 2}`;
-    explanation = `Let the numbers be ${ratioVal}x and ${ratioVal + 1}x. Their sum = ${ratioVal}x + ${ratioVal + 1}x = ${totalParts}x = ${sum} => x = ${multiplier}. The smaller number is ${ratioVal}x = ${ratioVal} * ${multiplier} = ${smaller}.`;
-  }
-  else if (topic === 'Simple Interest') {
-    const principal = (Math.floor(Math.random() * 5) + 1) * 1000; // 1000 to 5000
-    const rate = Math.floor(Math.random() * 5) + 4; // 4 to 8%
-    const years = Math.floor(Math.random() * 3) + 2; // 2 to 4 years
-    const si = (principal * rate * years) / 100;
-    questionText = `Find the simple interest on $${principal} at ${rate}% per annum for ${years} years.`;
-    options.A = `$${si}`;
-    options.B = `$${si + 50}`;
-    options.C = `$${si - 50}`;
-    options.D = `$${si * 1.15}`;
-    explanation = `Simple Interest (SI) = (P * R * T) / 100 = (${principal} * ${rate} * ${years}) / 100 = $${si}.`;
-  }
-  else if (topic === 'Probability') {
-    const targetSum = Math.floor(Math.random() * 5) + 6; // 6 to 10
-    // Outcomes for sum
-    let outcomes = 0;
-    for (let d1 = 1; d1 <= 6; d1++) {
-      for (let d2 = 1; d2 <= 6; d2++) {
-        if (d1 + d2 === targetSum) outcomes++;
-      }
+    if (selectedTopic === 'Percentages') {
+      const total = (Math.floor(Math.random() * 9) + 4) * 10; // 40 to 120
+      const percentChoices = [20, 30, 40, 60, 70, 80];
+      const percent = percentChoices[Math.floor(Math.random() * percentChoices.length)];
+      const boys = Math.round(total * (1 - percent / 100));
+      const girls = total - boys;
+      questionText = `In a class of ${total} students, ${percent}% are girls. How many boys are in the class?`;
+      correctAnswer = `${boys}`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`${girls}`, `${boys + 10}`, `${Math.max(1, boys - 5)}`, `${boys + 5}`],
+        (s) => `${boys + s * 3}`
+      );
+      explanation = `If ${percent}% are girls, then boys represent ${100 - percent}% of the class. Therefore, number of boys = ${100 - percent}% of ${total} = (${100 - percent}/100) * ${total} = ${boys}.`;
     }
-    questionText = `What is the probability of getting a sum of ${targetSum} when throwing two fair six-sided dice?`;
-    options.A = `${outcomes}/36`;
-    options.B = `${outcomes + 1}/36`;
-    options.C = `${outcomes - 1}/36`;
-    options.D = `1/6`;
-    explanation = `Total possible outcomes with 2 dice = 36. Favorable outcomes for a sum of ${targetSum} is ${outcomes}. Hence, probability = ${outcomes}/36.`;
+    else if (selectedTopic === 'Profit & Loss') {
+      const cp = (Math.floor(Math.random() * 15) + 5) * 10; // 50 to 190
+      const profitPercent = (Math.floor(Math.random() * 6) + 2) * 5; // 10 to 35
+      const sp = Math.round(cp * (100 + profitPercent)) / 100;
+      const profit = Math.round((sp - cp) * 100) / 100;
+      questionText = `A shopkeeper buys an item for $${cp} and sells it for $${sp}. What is the profit percentage?`;
+      correctAnswer = `${profitPercent}%`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`${profitPercent + 5}%`, `${Math.max(1, profitPercent - 5)}%`, `${profitPercent + 10}%`, `${profitPercent + 15}%`],
+        (s) => `${profitPercent + s * 4}%`
+      );
+      explanation = `Profit = Selling Price - Cost Price = $${sp} - $${cp} = $${profit}. Profit % = (Profit / Cost Price) * 100 = (${profit} / ${cp}) * 100 = ${profitPercent}%.`;
+    }
+    else if (selectedTopic === 'Average') {
+      const num1 = Math.floor(Math.random() * 30) + 10;
+      const num2 = Math.floor(Math.random() * 30) + 20;
+      const num3 = Math.floor(Math.random() * 30) + 30;
+      const sum = num1 + num2 + num3;
+      const avg = Math.round((sum / 3) * 10) / 10;
+      questionText = `Find the average of the three numbers: ${num1}, ${num2}, and ${num3}.`;
+      correctAnswer = `${avg}`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [
+          `${Math.round((avg + 2) * 10) / 10}`,
+          `${Math.round((avg - 1.5) * 10) / 10}`,
+          `${Math.round((avg + 4) * 10) / 10}`,
+          `${Math.round((avg - 3) * 10) / 10}`
+        ],
+        (s) => `${Math.round((avg + s * 2.5) * 10) / 10}`
+      );
+      explanation = `Average = (Sum of all values) / Total number of values = (${num1} + ${num2} + ${num3}) / 3 = ${sum} / 3 = ${avg}.`;
+    }
+    else if (selectedTopic === 'Ratio') {
+      const ratioVal = Math.floor(Math.random() * 4) + 2; // 2 to 5
+      const totalParts = ratioVal + (ratioVal + 1);
+      const multiplier = (Math.floor(Math.random() * 6) + 4) * 2; // 8 to 18
+      const sum = totalParts * multiplier;
+      const smaller = ratioVal * multiplier;
+      questionText = `If the ratio of two numbers is ${ratioVal}:${ratioVal + 1} and their sum is ${sum}, find the smaller number.`;
+      correctAnswer = `${smaller}`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`${smaller + multiplier}`, `${Math.max(1, smaller - multiplier)}`, `${sum / 2}`, `${smaller + 6}`],
+        (s) => `${smaller + s * 5}`
+      );
+      explanation = `Let the numbers be ${ratioVal}x and ${ratioVal + 1}x. Their sum = ${totalParts}x = ${sum} => x = ${multiplier}. The smaller number is ${ratioVal}x = ${ratioVal} * ${multiplier} = ${smaller}.`;
+    }
+    else if (selectedTopic === 'Simple Interest') {
+      const principal = (Math.floor(Math.random() * 9) + 1) * 500; // 500 to 4500
+      const rate = Math.floor(Math.random() * 6) + 4; // 4 to 9%
+      const years = Math.floor(Math.random() * 4) + 2; // 2 to 5 years
+      const si = Math.round((principal * rate * years) / 100);
+      questionText = `Find the simple interest on $${principal} at ${rate}% per annum for ${years} years.`;
+      correctAnswer = `$${si}`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`$${si + 50}`, `$${Math.max(10, si - 50)}`, `$${si + 100}`, `$${Math.round(si * 1.2)}`],
+        (s) => `$${si + s * 75}`
+      );
+      explanation = `Simple Interest (SI) = (P * R * T) / 100 = (${principal} * ${rate} * ${years}) / 100 = $${si}.`;
+    }
+    else if (selectedTopic === 'Probability') {
+      const targetSum = Math.floor(Math.random() * 7) + 5; // 5 to 11
+      let outcomes = 0;
+      for (let d1 = 1; d1 <= 6; d1++) {
+        for (let d2 = 1; d2 <= 6; d2++) {
+          if (d1 + d2 === targetSum) outcomes++;
+        }
+      }
+      questionText = `What is the probability of getting a sum of ${targetSum} when throwing two fair six-sided dice?`;
+      correctAnswer = `${outcomes}/36`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`${outcomes + 1}/36`, `${Math.max(1, outcomes - 1)}/36`, `${outcomes + 2}/36`, `${outcomes + 3}/36`],
+        (s) => `${outcomes + s + 2}/36`
+      );
+      explanation = `Total possible outcomes with 2 dice = 36. Favorable outcomes for a sum of ${targetSum} is ${outcomes}. Hence, probability = ${outcomes}/36.`;
+    }
+    else if (selectedTopic === 'Clocks') {
+      const hours = Math.floor(Math.random() * 5) + 2; // 2 to 6
+      const minutes = (Math.floor(Math.random() * 6) + 1) * 5; // 5 to 30
+      const angle = Math.abs(30 * hours - 5.5 * minutes);
+      questionText = `At what angle are the hands of a clock inclined at ${hours} hours ${minutes} minutes?`;
+      correctAnswer = `${angle} degrees`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`${angle + 10} degrees`, `${angle + 15} degrees`, `${Math.abs(angle - 5)} degrees`, `${angle + 25} degrees`],
+        (s) => `${angle + s * 12} degrees`
+      );
+      explanation = `Using the formula: Angle = |30 * H - 5.5 * M| = |30 * ${hours} - 5.5 * ${minutes}| = |${30 * hours} - ${5.5 * minutes}| = ${angle} degrees.`;
+    }
+    else if (selectedTopic === 'Compound Interest') {
+      const principal = (Math.floor(Math.random() * 5) + 1) * 1000; // 1000 to 5000
+      const rateChoices = [10, 20];
+      const rate = rateChoices[Math.floor(Math.random() * rateChoices.length)];
+      const factor = rate === 10 ? 1.21 : 1.44;
+      const amount = Math.round(principal * factor);
+      const ci = amount - principal;
+      questionText = `Find the compound interest on $${principal} at ${rate}% per annum for 2 years compounded annually.`;
+      correctAnswer = `$${ci}`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`$${ci + 20}`, `$${ci - 20}`, `$${Math.round(principal * (rate / 100) * 2)}`, `$${ci + 50}`],
+        (s) => `$${ci + s * 35}`
+      );
+      explanation = `Amount = P * (1 + R/100)^2 = ${principal} * (${1 + rate / 100})^2 = $${amount}. Compound Interest = Amount - Principal = $${ci}.`;
+    }
+    else if (selectedTopic === 'Coding-Decoding') {
+      const pairs = [
+        ['APEX', 'QUIZ'], ['MIND', 'TEST'], ['CODE', 'BYTE'], ['DATA', 'GRID'],
+        ['MATH', 'FAST'], ['STAR', 'MOON'], ['GAME', 'PLAY'], ['WORK', 'TIME'],
+        ['TEAM', 'GOAL'], ['BOOK', 'PAGE'], ['PLAN', 'STEP'], ['LAMP', 'DESK']
+      ];
+      const [sampleWord, targetWord] = pairs[Math.floor(Math.random() * pairs.length)];
+      const shift = [1, 2, 3][Math.floor(Math.random() * 3)];
+      const encodedSample = shiftWord(sampleWord, shift);
+      const encodedTarget = shiftWord(targetWord, shift);
+      questionText = `In a certain code, "${sampleWord}" is written as "${encodedSample}". How is "${targetWord}" written in that code?`;
+      correctAnswer = encodedTarget;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [shiftWord(targetWord, shift + 1), shiftWord(targetWord, -shift), shiftWord(encodedTarget, 1), shiftWord(targetWord, shift + 2)],
+        (s) => shiftWord(encodedTarget, s + 1)
+      );
+      explanation = `Each letter is shifted forward by +${shift} in the alphabet. Applying a +${shift} shift to "${targetWord}" produces "${encodedTarget}".`;
+    }
+    else if (selectedTopic === 'Number Theory') {
+      const primes = [7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101];
+      const bases = [2, 3, 5];
+      const divisor = primes[Math.floor(Math.random() * primes.length)];
+      const base = bases[Math.floor(Math.random() * bases.length)];
+      const power = divisor - 1;
+      questionText = `Find the remainder when ${base}^${power} is divided by the prime number ${divisor}.`;
+      correctAnswer = '1';
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`${divisor - 1}`, `${base}`, `${Math.floor(divisor / 2)}`, '0'],
+        (s) => `${s + 3}`
+      );
+      explanation = `By Fermat's Little Theorem, if p is a prime and a is not divisible by p, then a^(p-1) ≡ 1 (mod p). Here, ${divisor} is prime and not a divisor of ${base}, so ${base}^${power} ≡ 1 (mod ${divisor}).`;
+    }
+    else if (selectedTopic === 'Advanced Aptitude') {
+      const diff = Math.floor(Math.random() * 5) + 1; // 1 to 5
+      const resultVal = diff * diff;
+      const diffText = diff === 1 ? 'consecutive integers (differ by 1)' : `integers that differ by ${diff}`;
+      questionText = `If the equation x^2 - px + q = 0 has roots that are ${diffText}, what is the value of p^2 - 4q?`;
+      correctAnswer = `${resultVal}`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`${resultVal + 1}`, `${resultVal + 3}`, '0', `${diff * 2}`],
+        (s) => `${resultVal + s + 4}`
+      );
+      explanation = `Let the roots be r and r+${diff}. Sum p = 2r+${diff}, product q = r(r+${diff}). Then p^2 - 4q = (2r+${diff})^2 - 4r(r+${diff}) = ${diff}^2 = ${resultVal}.`;
+    }
+    else if (selectedTopic === 'TCS Questions') {
+      const presets = [
+        [8, 6, 12, 4], [10, 6, 12, 5], [12, 5, 10, 6], [9, 8, 12, 6],
+        [15, 4, 10, 6], [14, 6, 12, 7], [16, 5, 10, 8], [18, 4, 9, 8],
+        [12, 10, 15, 8], [20, 6, 15, 8], [10, 9, 15, 6], [12, 7, 14, 6]
+      ];
+      const [men, days, targetDays, requiredMen] = presets[Math.floor(Math.random() * presets.length)];
+      questionText = `In a placement test: If ${men} men can complete a project in ${days} days, how many men are needed to complete it in ${targetDays} days?`;
+      correctAnswer = `${requiredMen}`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`${requiredMen + 2}`, `${Math.max(1, requiredMen - 1)}`, `${men}`, `${requiredMen + 4}`],
+        (s) => `${requiredMen + s + 3}`
+      );
+      explanation = `Formula: M1 * D1 = M2 * D2. Therefore, ${men} * ${days} = M2 * ${targetDays} => M2 = (${men * days}) / ${targetDays} = ${requiredMen}.`;
+    }
+    else if (selectedTopic === 'Infosys Questions') {
+      const startOffset = Math.floor(Math.random() * 14); // 0 to 13 so 5 pairs fit within A-Z
+      const makePair = (idx) => String.fromCharCode(65 + idx) + String.fromCharCode(65 + idx + 1);
+      const seq = [0, 2, 4, 6].map((d) => makePair(startOffset + d));
+      const answerPair = makePair(startOffset + 8);
+      questionText = `Solve the next sequence element: ${seq.join(', ')}, ...`;
+      correctAnswer = answerPair;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [makePair(startOffset + 10), makePair(startOffset + 7), makePair(startOffset + 9), answerPair.split('').reverse().join('')],
+        (s) => makePair((startOffset + 10 + s) % 24)
+      );
+      explanation = `The sequence follows successive two-letter alphabetical pairs. Hence, ${answerPair} follows ${seq[3]}.`;
+    }
+    else if (selectedTopic === 'Accenture Questions') {
+      const ageRatio = Math.floor(Math.random() * 3) + 2; // 2, 3, or 4
+      const younger = Math.floor(Math.random() * 10) + 8; // 8 to 17
+      const older = younger * ageRatio;
+      const sum = younger + older;
+      questionText = `The age ratio of father and son is ${ageRatio}:1. If the sum of their ages is ${sum}, find the father's age.`;
+      correctAnswer = `${older} years`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`${younger} years`, `${older + 5} years`, `${Math.max(1, older - 5)} years`, `${older + 10} years`],
+        (s) => `${older + s * 3} years`
+      );
+      explanation = `Let ages be ${ageRatio}x and x. ${ageRatio}x + x = ${sum} => ${ageRatio + 1}x = ${sum} => x = ${younger}. Father is ${ageRatio}x = ${older} years old.`;
+    }
+    else if (selectedTopic === 'UPSC CSAT Questions') {
+      const combos = [
+        [20, 40, 50], [30, 60, 50], [40, 80, 50], [25, 50, 50],
+        [45, 75, 60], [24, 60, 40], [30, 50, 60], [40, 50, 80],
+        [15, 60, 25], [36, 45, 80], [20, 80, 25], [40, 60, 67]
+      ];
+      const [valA, valB, pct] = combos[Math.floor(Math.random() * combos.length)];
+      questionText = `If ${valA}% of A is equal to ${valB}% of B, approximately what percentage of A is B?`;
+      correctAnswer = `${pct}%`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`${pct + 15}%`, `${Math.max(10, pct - 15)}%`, `${pct + 25}%`, '120%'],
+        (s) => `${pct + s * 10}%`
+      );
+      explanation = `${valA / 100}A = ${valB / 100}B => B = (${valA}/${valB})A. Converting to percentage gives approximately ${pct}% of A.`;
+    }
+    else {
+      // Default SSC CGL Questions
+      const combos = [
+        [10, 10, 100], [10, 15, 125], [15, 10, 150], [20, 10, 180],
+        [12, 13, 200], [10, 20, 240], [15, 15, 300], [20, 20, 400]
+      ];
+      const [loss, gain, diffVal] = combos[Math.floor(Math.random() * combos.length)];
+      const cp = Math.round((diffVal * 100) / (loss + gain));
+      questionText = `A shopkeeper sells an article at a loss of ${loss}%. If he had sold it for $${diffVal} more, he would have gained ${gain}%. Find the Cost Price.`;
+      correctAnswer = `$${cp}`;
+      optionValues = buildDistinctOptions(
+        correctAnswer,
+        [`$${cp + 100}`, `$${Math.max(50, cp - 100)}`, `$${Math.round(cp * 1.2)}`, `$${cp + 150}`],
+        (s) => `$${cp + s * 80}`
+      );
+      explanation = `The difference in percentage = ${loss}% + ${gain}% = ${loss + gain}%. So ${loss + gain}% of Cost Price = $${diffVal} => Cost Price = $${cp}.`;
+    }
+
+    return { questionText, correctAnswer, optionValues, explanation };
+  };
+
+  // Try multiple times to avoid repeating any previously asked question
+  let chosen = null;
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const candidateTopic = attempt < 5
+      ? topic
+      : levelTopics[Math.floor(Math.random() * levelTopics.length)];
+    const generated = buildSingleQuestion(candidateTopic);
+    if (!askedSet.has(generated.questionText.trim().toLowerCase())) {
+      topic = candidateTopic;
+      chosen = generated;
+      break;
+    }
+    chosen = generated;
   }
-  else if (topic === 'Clocks') {
-    const hours = Math.floor(Math.random() * 5) + 2; // 2 to 6
-    const minutes = (Math.floor(Math.random() * 6) + 1) * 5; // 5 to 30
-    const angle = Math.abs(30 * hours - 5.5 * minutes);
-    questionText = `At what angle are the hands of a clock inclined at ${hours} hours ${minutes} minutes?`;
-    options.A = `${angle} degrees`;
-    options.B = `${angle + 10} degrees`;
-    options.C = `${angle - 5} degrees`;
-    options.D = `0 degrees`;
-    explanation = `Using the formula: Angle = |30 * H - 5.5 * M| = |30 * ${hours} - 5.5 * ${minutes}| = |${30 * hours} - ${5.5 * minutes}| = ${angle} degrees.`;
-  }
-  else if (topic === 'Compound Interest') {
-    const principal = (Math.floor(Math.random() * 3) + 1) * 1000; // 1000 to 3000
-    const rate = 10;
-    const amount = principal * 1.21; // 2 years at 10%
-    const ci = amount - principal;
-    questionText = `Find the compound interest on $${principal} at ${rate}% per annum for 2 years compounded annually.`;
-    options.A = `$${ci}`;
-    options.B = `$${ci + 20}`;
-    options.C = `$${ci - 20}`;
-    options.D = `$${principal * 0.2}`;
-    explanation = `Amount = P * (1 + R/100)^T = ${principal} * (1.1)^2 = ${principal} * 1.21 = $${amount}. Compound Interest = Amount - Principal = $${ci}.`;
-  }
-  else if (topic === 'Coding-Decoding') {
-    questionText = `In a certain code, "APEX" is written as "BQFY". How is "QUIZ" written in that code?`;
-    options.A = `RVJA`;
-    options.B = `RVJB`;
-    options.C = `SWKB`;
-    options.D = `PTJY`;
-    explanation = `Each letter is shifted forward by +1 letter in the alphabet: Q->R, U->V, I->J, Z->A (loops back). Thus, "QUIZ" becomes "RVJA".`;
-  }
-  else if (topic === 'Number Theory') {
-    const divisor = 101;
-    const base = 2;
-    const power = 100;
-    questionText = `Find the remainder when ${base}^${power} is divided by the prime number ${divisor}.`;
-    options.A = `1`;
-    options.B = `${divisor - 1}`;
-    options.C = `2`;
-    options.D = `50`;
-    explanation = `By Fermat's Little Theorem, if p is a prime and a is not divisible by p, then a^(p-1) ≡ 1 (mod p). Here, 101 is prime, so 2^100 ≡ 1 (mod 101).`;
-  }
-  else if (topic === 'Advanced Aptitude') {
-    questionText = `If the equation x^2 - px + q = 0 has roots that are consecutive integers, what is the value of p^2 - 4q?`;
-    options.A = `1`;
-    options.B = `2`;
-    options.C = `4`;
-    options.D = `0`;
-    explanation = `Let the consecutive roots be r and r+1. Sum p = 2r+1. Product q = r(r+1). Then p^2 - 4q = (2r+1)^2 - 4r(r+1) = 4r^2 + 4r + 1 - 4r^2 - 4r = 1.`;
-  }
-  else if (topic === 'TCS Questions') {
-    const men = Math.floor(Math.random() * 5) + 8; // 8 to 12
-    const days = Math.floor(Math.random() * 4) + 6; // 6 to 9
-    const targetDays = days + 2;
-    const requiredMen = Math.round((men * days) / targetDays);
-    questionText = `In a placement test: If ${men} men can complete a project in ${days} days, how many men are needed to complete it in ${targetDays} days?`;
-    options.A = `${requiredMen}`;
-    options.B = `${requiredMen + 3}`;
-    options.C = `${requiredMen - 2}`;
-    options.D = `${men + 1}`;
-    explanation = `Formula: M1 * D1 = M2 * D2. Therefore, ${men} * ${days} = M2 * ${targetDays} => M2 = (${men * days}) / ${targetDays} ≈ ${requiredMen}.`;
-  }
-  else if (topic === 'Infosys Questions') {
-    questionText = `Solve the next sequence element: AB, CD, EF, GH, ...`;
-    options.A = `IJ`;
-    options.B = `KL`;
-    options.C = `MN`;
-    options.D = `JI`;
-    explanation = `The sequence follows successive alphabetical pairs. Hence, IJ follows GH.`;
-  }
-  else if (topic === 'Accenture Questions') {
-    const ageRatio = 2; // e.g. 2:1
-    const sum = 30;
-    const younger = sum / (ageRatio + 1);
-    const older = younger * ageRatio;
-    questionText = `The age ratio of father and son is ${ageRatio}:1. If the sum of their ages is ${sum}, find the father's age.`;
-    options.A = `${older} years`;
-    options.B = `${younger} years`;
-    options.C = `${older + 5} years`;
-    options.D = `${older - 5} years`;
-    explanation = `Let ages be ${ageRatio}x and x. ${ageRatio}x + x = ${sum} => 3x = 30 => x = 10. Father is ${ageRatio}x = ${older} years old.`;
-  }
-  else if (topic === 'UPSC CSAT Questions') {
-    const val = 40;
-    questionText = `If ${val}% of A is equal to 60% of B, what percentage of A is B?`;
-    options.A = `${Math.round((val / 60) * 100)}%`;
-    options.B = `50%`;
-    options.C = `75%`;
-    options.D = `120%`;
-    explanation = `0.4A = 0.6B => B = (0.4/0.6)A = 2/3 A. So B is approx 67% of A.`;
-  }
-  else {
-    // Default SSC CGL
-    const loss = 10;
-    const gain = 10;
-    const diffVal = 100;
-    const cp = (diffVal * 100) / (loss + gain);
-    questionText = `A shopkeeper sells an article at a loss of ${loss}%. If he had sold it for $${diffVal} more, he would have gained ${gain}%. Find the Cost Price.`;
-    options.A = `$${cp}`;
-    options.B = `$${cp + 100}`;
-    options.C = `$${cp - 100}`;
-    options.D = `$${cp * 1.2}`;
-    explanation = `The difference in percentage = ${loss}% + ${gain}% = ${loss + gain}%. So ${loss + gain}% of Cost Price = $${diffVal} => Cost Price = $${cp}.`;
+
+  let { questionText, correctAnswer, optionValues, explanation } = chosen;
+  if (askedSet.has(questionText.trim().toLowerCase())) {
+    questionText = `${questionText} [Variant #${askedQuestions.length + 1}]`;
   }
 
   // Randomize option placement (shuffle)
   const letters = ['A', 'B', 'C', 'D'];
-  const optionValues = [options.A, options.B, options.C, options.D];
-  
   const shuffledValues = [...optionValues];
   for (let i = shuffledValues.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -580,14 +738,8 @@ function generateDynamicMockQuestion(level, previousQuestionsList) {
     D: shuffledValues[3]
   };
 
-  const correctIndex = shuffledValues.indexOf(options.A);
+  const correctIndex = shuffledValues.indexOf(correctAnswer);
   const correctLetter = letters[correctIndex >= 0 ? correctIndex : 0];
-
-  // Deduplicate against Asked list to ensure strict unique checks
-  if (askedQuestions.includes(questionText)) {
-    // Modify values slightly to make it unique
-    questionText += ' (Verify speed)';
-  }
 
   return {
     questionText,
