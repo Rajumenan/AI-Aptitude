@@ -5,6 +5,14 @@ const isGeminiEnabled = () => {
   return !!process.env.GEMINI_API_KEY;
 };
 
+const GEMINI_MODELS = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
+
+const formatErrorDetails = (error) => {
+  const cause = error?.cause;
+  const causeMsg = cause ? ` (${cause.code || cause.message || cause})` : '';
+  return `${error?.message || 'Unknown error'}${causeMsg}`;
+};
+
 // Lazily retrieve Gemini client so runtime/test env changes are respected
 let cachedApiKey = null;
 let genAI = null;
@@ -90,10 +98,12 @@ exports.generateAIQuestion = async (level, previousQuestionsList = []) => {
     ? previousQuestionsList.map(q => q.questionText)
     : previousQuestionsList;
 
+  let modelIndex = 0;
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    const modelName = GEMINI_MODELS[Math.min(modelIndex, GEMINI_MODELS.length - 1)];
     try {
       const client = getGeminiClient();
-      const model = client.getGenerativeModel({ model: 'gemini-3.5-flash' });
+      const model = client.getGenerativeModel({ model: modelName });
 
       // Build a strongly-worded anti-duplication context
       let previousQuestionsContext;
@@ -206,11 +216,12 @@ ${retryNote}`;
         continue;
       }
 
-      console.log(`[AI SERVICE] Generated unique question on attempt ${attempt}: "${question.topic}"`);
+      console.log(`[AI SERVICE] Generated unique question on attempt ${attempt} (${modelName}): "${question.topic}"`);
       return question;
 
     } catch (error) {
-      console.error(`[AI SERVICE] Gemini Question Generation Error (attempt ${attempt}):`, error.message);
+      console.error(`[AI SERVICE] Gemini Question Generation Error (attempt ${attempt}, model ${modelName}):`, formatErrorDetails(error));
+      modelIndex++;
       if (attempt === MAX_RETRIES) {
         console.warn('[AI SERVICE] Gemini API failed. Using dynamic mock generator.');
         return generateDynamicMockQuestion(level, previousQuestionsList);
@@ -229,17 +240,18 @@ exports.generateHint = async (questionText, options, hintNumber = 1) => {
     return generateMockHint(questionText, options, hintNumber);
   }
 
-  try {
-    const client = getGeminiClient();
-    const model = client.getGenerativeModel({ model: 'gemini-3.5-flash' });
+  const client = getGeminiClient();
+  for (const modelName of GEMINI_MODELS) {
+    try {
+      const model = client.getGenerativeModel({ model: modelName });
 
-    const hintDirectiveness = {
-      1: 'Level 1 Clue: Give a simple 1-sentence clue about the basic formula or idea to use.',
-      2: 'Level 2 Clue: Give a simple 1-sentence tip on how to set up or solve the problem.',
-      3: 'Level 3 Clue: Walk through the very first calculation step in 1-2 simple sentences.'
-    };
+      const hintDirectiveness = {
+        1: 'Level 1 Clue: Give a simple 1-sentence clue about the basic formula or idea to use.',
+        2: 'Level 2 Clue: Give a simple 1-sentence tip on how to set up or solve the problem.',
+        3: 'Level 3 Clue: Walk through the very first calculation step in 1-2 simple sentences.'
+      };
 
-    const promptText = `You are a friendly aptitude tutor. Give a very simple, easy-to-understand hint for this question.
+      const promptText = `You are a friendly aptitude tutor. Give a very simple, easy-to-understand hint for this question.
 
 Question: ${questionText}
 Options:
@@ -257,33 +269,35 @@ STRICT SIMPLICITY GUIDELINES:
 - Get straight to the point.
 - NEVER state the correct answer or mention option letters (A, B, C, or D).`;
 
-    const schema = {
-      type: 'object',
-      properties: {
-        hint: {
-          type: 'string',
-          description: 'A very simple, short, 1-2 sentence hint.'
+      const schema = {
+        type: 'object',
+        properties: {
+          hint: {
+            type: 'string',
+            description: 'A very simple, short, 1-2 sentence hint.'
+          }
+        },
+        required: ['hint']
+      };
+
+      const result = await model.generateContent({
+        contents: [{ role: 'user', parts: [{ text: promptText }] }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          responseSchema: schema,
+          temperature: 0.3
         }
-      },
-      required: ['hint']
-    };
+      });
 
-    const result = await model.generateContent({
-      contents: [{ role: 'user', parts: [{ text: promptText }] }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema: schema,
-        temperature: 0.3
-      }
-    });
+      const responseText = result.response.text();
+      return JSON.parse(responseText);
 
-    const responseText = result.response.text();
-    return JSON.parse(responseText);
-
-  } catch (error) {
-    console.error('[AI SERVICE] Gemini Hint Generation Error:', error.message);
-    return generateMockHint(questionText, options, hintNumber);
+    } catch (error) {
+      console.error(`[AI SERVICE] Gemini Hint Generation Error (${modelName}):`, formatErrorDetails(error));
+    }
   }
+
+  return generateMockHint(questionText, options, hintNumber);
 };
 
 
@@ -297,54 +311,55 @@ exports.analyzePerformance = async (quizData) => {
     return generateMockAnalysis(score, level);
   }
 
-  try {
-    const client = getGeminiClient();
-    const model = client.getGenerativeModel({ model: 'gemini-3.5-flash' });
+  const client = getGeminiClient();
+  for (const modelName of GEMINI_MODELS) {
+    try {
+      const model = client.getGenerativeModel({ model: modelName });
 
-    const schema = {
-      type: 'object',
-      properties: {
-        strongTopics: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'A list of 2-3 topics where the user performed well.'
+      const schema = {
+        type: 'object',
+        properties: {
+          strongTopics: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'A list of 2-3 topics where the user performed well.'
+          },
+          weakTopics: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'A list of 2-3 topics where the user made mistakes.'
+          },
+          learningSuggestions: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Specific actionable learning tasks or resources to improve.'
+          },
+          difficultyAnalysis: {
+            type: 'string',
+            description: 'A brief evaluation of the user\'s performance at this level.'
+          },
+          recommendedNextLevel: {
+            type: 'string',
+            enum: ['Basic', 'Intermediate', 'Advance', 'Company Related', 'Government Exams'],
+            description: 'The next recommended difficulty level.'
+          }
         },
-        weakTopics: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'A list of 2-3 topics where the user made mistakes.'
-        },
-        learningSuggestions: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Specific actionable learning tasks or resources to improve.'
-        },
-        difficultyAnalysis: {
-          type: 'string',
-          description: 'A brief evaluation of the user\'s performance at this level.'
-        },
-        recommendedNextLevel: {
-          type: 'string',
-          enum: ['Basic', 'Intermediate', 'Advance', 'Company Related', 'Government Exams'],
-          description: 'The next recommended difficulty level.'
-        }
-      },
-      required: ['strongTopics', 'weakTopics', 'learningSuggestions', 'difficultyAnalysis', 'recommendedNextLevel']
-    };
-
-    // Construct mapping of questions, topics and if user was correct
-    const performanceSummary = questions.map((q, idx) => {
-      const isCorrect = q.correctOption === answers[idx];
-      return {
-        topic: q.topic,
-        question: q.questionText,
-        userAnswer: answers[idx],
-        correctAnswer: q.correctOption,
-        status: isCorrect ? 'Correct' : 'Incorrect'
+        required: ['strongTopics', 'weakTopics', 'learningSuggestions', 'difficultyAnalysis', 'recommendedNextLevel']
       };
-    });
 
-    const promptText = `Analyze the user's performance in a ${level} level aptitude quiz.
+      // Construct mapping of questions, topics and if user was correct
+      const performanceSummary = questions.map((q, idx) => {
+        const isCorrect = q.correctOption === answers[idx];
+        return {
+          topic: q.topic,
+          question: q.questionText,
+          userAnswer: answers[idx],
+          correctAnswer: q.correctOption,
+          status: isCorrect ? 'Correct' : 'Incorrect'
+        };
+      });
+
+      const promptText = `Analyze the user's performance in a ${level} level aptitude quiz.
     
 Here are the quiz details:
 - Level: ${level}
@@ -359,22 +374,24 @@ Please generate:
 4. Overall feedback evaluating their performance (e.g. speed, concepts, common pitfalls)
 5. Recommended next level (Must be one of: 'Basic', 'Intermediate', 'Advance', 'Company Related', 'Government Exams')`;
 
-    const result = await model.generateContent({
-      contents: [{ role: 'user', parts: [{ text: promptText }] }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema: schema,
-        temperature: 0.5
-      }
-    });
+      const result = await model.generateContent({
+        contents: [{ role: 'user', parts: [{ text: promptText }] }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          responseSchema: schema,
+          temperature: 0.5
+        }
+      });
 
-    const responseText = result.response.text();
-    return JSON.parse(responseText);
+      const responseText = result.response.text();
+      return JSON.parse(responseText);
 
-  } catch (error) {
-    console.error('[AI SERVICE] Gemini Analysis Error:', error.message);
-    return generateMockAnalysis(score, level);
+    } catch (error) {
+      console.error(`[AI SERVICE] Gemini Analysis Error (${modelName}):`, formatErrorDetails(error));
+    }
   }
+
+  return generateMockAnalysis(score, level);
 };
 
 // --- Programmatic Mock Generators (No Stored Database Questions) ---
